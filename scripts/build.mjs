@@ -175,6 +175,125 @@ export function buildLocator(counties) {
   };
 }
 
+// ---------- Counties whose outline the state extract cuts off ----------
+// Geofabrik's state extracts stop a little past the state line, so a county whose boundary runs outside it
+// (Cook County out into Lake Michigan, counties along a border river or the coast) comes out with pieces
+// missing and can't be made into a shape: those counties used to be skipped silently (~60 nationwide).
+// Their complete outlines are fetched from the OpenStreetMap API instead. And counties of the next state
+// over (or Canada) that happen to lie inside the extract are dropped: their roads would be cut off.
+
+/** Decode OPL's %xxxx% escapes. */
+const oplText = (s) => s.replace(/%([0-9a-fA-F]+)%/g, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+
+/** Every administrative boundary relation in a file: id, name, admin_level (complete or not). */
+export function boundaryRelations(oplLines) {
+  const out = [];
+  for (const line of oplLines) {
+    if (!line.startsWith('r')) continue;
+    const id = Number(line.slice(1, line.indexOf(' ')));
+    const t = / T([^ ]*)/.exec(line);
+    const tags = {};
+    for (const kv of t?.[1] ? t[1].split(',') : []) {
+      const eq = kv.indexOf('=');
+      if (eq > 0) tags[oplText(kv.slice(0, eq))] = oplText(kv.slice(eq + 1));
+    }
+    if (tags.boundary === 'administrative' && tags.name) out.push({ id, name: tags.name, level: tags.admin_level });
+  }
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** A relation's complete outline from the OpenStreetMap API, as rings ([lon, lat] points), or null. */
+async function fetchOutline(id, work) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(`https://api.openstreetmap.org/api/0.6/relation/${id}/full`, {
+        headers: { 'User-Agent': 'roadslesstraveled-roads build (github.com/ohioperformancesolutions/roadslesstraveled-roads)' },
+      });
+      if (res.status === 404 || res.status === 410) return null; // deleted
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const file = join(work, `r${id}.osm`);
+      writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+      const gj = join(work, `r${id}.geojsonseq`);
+      osmium('export', file, '-f', 'geojsonseq', '--geometry-types=polygon', '--add-unique-id=type_id', '-o', gj, '--overwrite');
+      for await (const f of features(gj)) {
+        if (osmId(f.id, 'r') !== id) continue;
+        return f.geometry.type === "Polygon" ? f.geometry.coordinates : f.geometry.coordinates.flat();
+      }
+      return null; // the outline is broken in the map data itself
+    } catch (e) {
+      console.log(`  relation ${id}: ${e.message}, retrying`);
+      await sleep(5000 * (attempt + 1));
+    }
+  }
+  return null;
+}
+
+/**
+ * Is this county in the state? Points spread over the inside of the county (not its edge, which a border
+ * county shares with the state line) are tested against the state's outline: in if most are inside.
+ */
+export function inState(countyRings, stateRings) {
+  let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+  for (const r of countyRings)
+    for (const [x, y] of r) {
+      if (x < w) w = x;
+      if (x > e) e = x;
+      if (y < s) s = y;
+      if (y > n) n = y;
+    }
+  let inCounty = 0;
+  let inBoth = 0;
+  const G = 24;
+  for (let i = 0; i < G; i++)
+    for (let j = 0; j < G; j++) {
+      const x = w + ((e - w) * (i + 0.5)) / G;
+      const y = s + ((n - s) * (j + 0.5)) / G;
+      if (!insideRings(countyRings, x, y)) continue;
+      inCounty++;
+      if (insideRings(stateRings, x, y)) inBoth++;
+    }
+  if (!inCounty) return insideRings(stateRings, (w + e) / 2, (s + n) / 2); // tiny or odd shape: its middle
+  return inBoth / inCounty > 0.5;
+}
+
+/** Fill in cut-off counties (and the state outline if needed), then keep only the state's own counties. */
+async function repairCounties(work, stateName, counties, stateItself) {
+  osmium('cat', join(work, 'bnd.pbf'), '-t', 'relation', '-f', 'opl', '-o', join(work, 'bnd.opl'), '--overwrite');
+  const rels = boundaryRelations(readFileSync(join(work, 'bnd.opl'), 'utf8').split('\n'));
+  const have = new Set(counties.map((c) => c.id));
+  if (!stateItself.length) {
+    const st = rels.find((r) => r.level === '4' && r.name.toLowerCase() === stateName.toLowerCase());
+    const rings = st && (await fetchOutline(st.id, work));
+    if (rings) stateItself.push({ id: st.id, name: st.name, rings });
+  }
+  const missing = rels.filter((r) => r.level === '6' && !have.has(r.id));
+  console.log(`${missing.length} county outlines cut off by the extract: fetching them`);
+  let added = 0;
+  for (const r of missing) {
+    const rings = await fetchOutline(r.id, work);
+    await sleep(1000); // be gentle with the OpenStreetMap API
+    if (!rings) continue;
+    if (stateItself.length && !inState(rings, stateItself[0].rings)) continue; // the next state over
+    counties.push({ id: r.id, name: r.name, rings });
+    added++;
+    console.log(`  + ${r.name}`);
+  }
+  if (!stateItself.length) {
+    console.log("  (no state outline: can't check which counties belong to the state)");
+    return;
+  }
+  const stateRings = stateItself[0].rings;
+  for (let i = counties.length - 1; i >= 0; i--) {
+    if (have.has(counties[i].id) && !inState(counties[i].rings, stateRings)) {
+      console.log(`  - ${counties[i].name} (outside ${stateName})`);
+      counties.splice(i, 1);
+    }
+  }
+  console.log(`${added} cut-off counties added`);
+}
+
 async function main() {
   const [pbf, outDir, stateName] = process.argv.slice(2);
   if (!pbf || !outDir || !stateName) {
@@ -202,6 +321,7 @@ async function main() {
     else if (p.admin_level === '8') cities.push(c);
     else if (p.name.toLowerCase() === stateName.toLowerCase()) stateItself.push(c);
   }
+  await repairCounties(work, stateName, counties, stateItself);
   // Washington, DC has no counties: it counts as its own county (as the Census treats it), like the app.
   if (!counties.length && stateItself.length) counties.push(stateItself[0]);
   console.log(`${stateName}: ${counties.length} counties`);
