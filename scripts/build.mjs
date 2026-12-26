@@ -205,7 +205,7 @@ export function boundaryRelations(oplLines) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A relation's complete outline from the OpenStreetMap API, as rings ([lon, lat] points), or null. */
-async function fetchOutline(id, work) {
+async function fetchOutline(id, work, must = false) {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const res = await fetch(`https://api.openstreetmap.org/api/0.6/relation/${id}/full`, {
@@ -227,6 +227,8 @@ async function fetchOutline(id, work) {
       await sleep(5000 * (attempt + 1));
     }
   }
+  // A county that can't be fetched must stop the build (last month's files stay up) rather than go missing.
+  if (must) throw new Error(`could not fetch the outline of relation ${id}`);
   return null;
 }
 
@@ -272,7 +274,7 @@ async function repairCounties(work, stateName, counties, stateItself) {
   console.log(`${missing.length} county outlines cut off by the extract: fetching them`);
   let added = 0;
   for (const r of missing) {
-    const rings = await fetchOutline(r.id, work);
+    const rings = await fetchOutline(r.id, work, true);
     await sleep(1000); // be gentle with the OpenStreetMap API
     if (!rings) continue;
     if (stateItself.length && !inState(rings, stateItself[0].rings)) continue; // the next state over
@@ -389,7 +391,7 @@ async function main() {
   console.log('county grid ready');
   // Each city goes in the file of every county where it has streets. (Not every county its border touches:
   // the app would download those counties' roads for nothing.) Found while sorting the roads, below.
-  const cityCounties = cities.map(() => new Set());
+  const cityMiles = cities.map(() => new Map()); // county -> length of the city's streets there (degrees)
   const cityGrid = new Map(); // ~1 km cell -> cities whose box touches it
   const cellKey = (x, y) => (x + 20000) * 40000 + (y + 10000);
   const inCity = cities.map((c) => insideTester(c.rings));
@@ -410,14 +412,15 @@ async function main() {
         cityGrid.get(key).push(k);
       }
   });
-  /** Note which county a stretch of road inside a city is in (skipped once that pair is known). */
-  const noteCity = (lon, lat) => {
+  /** Add a stretch of road to its city's length in that county. */
+  const noteCity = (lon, lat, len) => {
     const near = cityGrid.get(cellKey(Math.floor(lon / CELL), Math.floor(lat / CELL)));
     if (!near) return;
-    const cs = locate(lon, lat);
+    let cs = null;
     for (const k of near) {
-      if (cs.every((ci) => cityCounties[k].has(ci)) || !inCity[k](lon, lat)) continue;
-      for (const ci of cs) cityCounties[k].add(ci);
+      if (!inCity[k](lon, lat)) continue;
+      cs ??= locate(lon, lat);
+      for (const ci of cs) cityMiles[k].set(ci, (cityMiles[k].get(ci) ?? 0) + len);
     }
   };
   console.log(`${cities.length} cities and towns`);
@@ -444,7 +447,7 @@ async function main() {
     const hit = new Set();
     for (const [lon, lat] of coords) for (const ci of locate(lon, lat)) hit.add(ci);
     if (!hit.size) continue;
-    for (let k = 1; k < coords.length; k++) noteCity((coords[k - 1][0] + coords[k][0]) / 2, (coords[k - 1][1] + coords[k][1]) / 2);
+    for (let k = 1; k < coords.length; k++) noteCity((coords[k - 1][0] + coords[k][0]) / 2, (coords[k - 1][1] + coords[k][1]) / 2, Math.hypot((coords[k][0] - coords[k - 1][0]) * 0.77, coords[k][1] - coords[k - 1][1]));
     const enc = [];
     encodeWay(flags, coords, enc);
     const text = enc.join(',');
@@ -457,6 +460,11 @@ async function main() {
   }
   counties.forEach((_, ci) => flush(ci));
 
+  // Under 0.5% of its streets is just a road running along the county line, not really part of the city there.
+  const cityCounties = cityMiles.map((m) => {
+    const all = [...m.values()].reduce((a, b) => a + b, 0);
+    return new Set([...m].filter(([, len]) => len >= all * 0.005).map(([ci]) => ci));
+  });
   const citiesByCounty = counties.map(() => []);
   cities.forEach((city, k) => {
     const outline = encodeOutline(city.rings);
