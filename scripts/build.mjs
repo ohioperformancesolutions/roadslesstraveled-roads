@@ -294,6 +294,57 @@ async function repairCounties(work, stateName, counties, stateItself) {
   console.log(`${added} cut-off counties added`);
 }
 
+/**
+ * A quick "is this point inside" test for one set of rings: edges sorted into latitude bands, so each point is
+ * checked against the few edges at its own latitude.
+ */
+export function insideTester(rings) {
+  let s = Infinity, n = -Infinity, w = Infinity, e = -Infinity, edges = 0;
+  for (const r of rings)
+    for (const [x, y] of r) {
+      if (y < s) s = y;
+      if (y > n) n = y;
+      if (x < w) w = x;
+      if (x > e) e = x;
+      edges++;
+    }
+  const count = Math.max(1, Math.min(2000, edges));
+  const step = (n - s) / count || 1;
+  const rows = Array.from({ length: count + 1 }, () => []);
+  for (const r of rings)
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const [xi, yi] = r[i];
+      const [xj, yj] = r[j];
+      if (yi === yj) continue;
+      for (let k = Math.floor((Math.min(yi, yj) - s) / step), to = Math.floor((Math.max(yi, yj) - s) / step); k <= to; k++)
+        rows[Math.min(k, count)].push([xi, yi, xj, yj]);
+    }
+  return (lon, lat) => {
+    if (lat < s || lat > n || lon < w || lon > e) return false;
+    let inside = false;
+    for (const [xi, yi, xj, yj] of rows[Math.min(Math.floor((lat - s) / step), count)])
+      if (yi > lat !== yj > lat && lon < xi + ((lat - yi) * (xj - xi)) / (yj - yi)) inside = !inside;
+    return inside;
+  };
+}
+
+/** New York City is the one city mapped a level up (its five boroughs are counties inside it). */
+const isNYC = (stateName, level, name) => stateName === 'New York' && level === '5' && /^(City of )?New York( City)?$/.test(name);
+
+/** Towns whose outline the extract cut off (like repairCounties): fetch the complete ones. */
+async function repairCities(work, stateName, cities) {
+  const rels = boundaryRelations(readFileSync(join(work, 'bnd.opl'), 'utf8').split('\n'));
+  const have = new Set(cities.map((c) => c.id));
+  const missing = rels.filter((r) => (r.level === '8' || isNYC(stateName, r.level, r.name)) && !have.has(r.id));
+  missing.sort((a, b) => Number(b.level === '5') - Number(a.level === '5'));
+  console.log(`${missing.length} town outlines cut off by the extract: fetching them`);
+  for (const r of missing.slice(0, 200)) {
+    const rings = await fetchOutline(r.id, work);
+    await sleep(1000);
+    if (rings) cities.push({ id: r.id, name: r.level === '5' ? 'New York City' : r.name, rings });
+  }
+}
+
 async function main() {
   const [pbf, outDir, stateName] = process.argv.slice(2);
   if (!pbf || !outDir || !stateName) {
@@ -312,16 +363,19 @@ async function main() {
   const cities = []; // incorporated cities and towns (admin_level 8)
   for await (const f of features(join(work, 'bnd.geojsonseq'))) {
     const p = f.properties ?? {};
-    if (!p.name || !['4', '6', '8'].includes(p.admin_level)) continue;
+    const nyc = p.name && isNYC(stateName, p.admin_level, p.name);
+    if (!p.name || !(nyc || ['4', '6', '8'].includes(p.admin_level))) continue;
     const id = osmId(f.id, 'r');
     if (id == null) continue;
     const polys = f.geometry.type === 'Polygon' ? [f.geometry.coordinates] : f.geometry.coordinates;
     const c = { id, name: p.name, rings: polys.flat() };
     if (p.admin_level === '6') counties.push(c);
+    else if (nyc) cities.push({ ...c, name: 'New York City' });
     else if (p.admin_level === '8') cities.push(c);
     else if (p.name.toLowerCase() === stateName.toLowerCase()) stateItself.push(c);
   }
   await repairCounties(work, stateName, counties, stateItself);
+  await repairCities(work, stateName, cities);
   // Washington, DC has no counties: it counts as its own county (as the Census treats it), like the app.
   if (!counties.length && stateItself.length) counties.push(stateItself[0]);
   console.log(`${stateName}: ${counties.length} counties`);
@@ -333,16 +387,39 @@ async function main() {
   }
   const locate = buildLocator(counties);
   console.log('county grid ready');
-  // Each city goes in the file of every county it reaches (a few cities span several counties).
-  const citiesByCounty = counties.map(() => []);
-  for (const city of cities) {
-    const outline = encodeOutline(city.rings);
-    if (!outline.length) continue;
-    const hit = new Set();
-    for (const ring of city.rings) for (let i = 0; i < ring.length; i += 5) for (const ci of locate(ring[i][0], ring[i][1])) hit.add(ci);
-    const entry = { id: city.id, name: city.name, counties: [...hit].map((ci) => counties[ci].id), outline };
-    for (const ci of hit) citiesByCounty[ci].push(entry);
-  }
+  // Each city goes in the file of every county where it has streets. (Not every county its border touches:
+  // the app would download those counties' roads for nothing.) Found while sorting the roads, below.
+  const cityCounties = cities.map(() => new Set());
+  const cityGrid = new Map(); // ~1 km cell -> cities whose box touches it
+  const cellKey = (x, y) => (x + 20000) * 40000 + (y + 10000);
+  const inCity = cities.map((c) => insideTester(c.rings));
+  cities.forEach((c, k) => {
+    let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+    for (const r of c.rings)
+      for (const [x, y] of r) {
+        if (x < w) w = x;
+        if (x > e) e = x;
+        if (y < s) s = y;
+        if (y > n) n = y;
+      }
+    if (e - w > 180) return; // wraps around the 180° line
+    for (let x = Math.floor(w / CELL); x <= Math.floor(e / CELL); x++)
+      for (let y = Math.floor(s / CELL); y <= Math.floor(n / CELL); y++) {
+        const key = cellKey(x, y);
+        if (!cityGrid.has(key)) cityGrid.set(key, []);
+        cityGrid.get(key).push(k);
+      }
+  });
+  /** Note which county a stretch of road inside a city is in (skipped once that pair is known). */
+  const noteCity = (lon, lat) => {
+    const near = cityGrid.get(cellKey(Math.floor(lon / CELL), Math.floor(lat / CELL)));
+    if (!near) return;
+    const cs = locate(lon, lat);
+    for (const k of near) {
+      if (cs.every((ci) => cityCounties[k].has(ci)) || !inCity[k](lon, lat)) continue;
+      for (const ci of cs) cityCounties[k].add(ci);
+    }
+  };
   console.log(`${cities.length} cities and towns`);
 
   // 2. One pass over the state's roads: each road goes to every county it has a point in (like the app's
@@ -367,6 +444,7 @@ async function main() {
     const hit = new Set();
     for (const [lon, lat] of coords) for (const ci of locate(lon, lat)) hit.add(ci);
     if (!hit.size) continue;
+    for (let k = 1; k < coords.length; k++) noteCity((coords[k - 1][0] + coords[k][0]) / 2, (coords[k - 1][1] + coords[k][1]) / 2);
     const enc = [];
     encodeWay(flags, coords, enc);
     const text = enc.join(',');
@@ -378,6 +456,15 @@ async function main() {
     if (++n % 200000 === 0) console.log(`${n} roads sorted`);
   }
   counties.forEach((_, ci) => flush(ci));
+
+  const citiesByCounty = counties.map(() => []);
+  cities.forEach((city, k) => {
+    const outline = encodeOutline(city.rings);
+    if (!outline.length || !cityCounties[k].size) return;
+    const entry = { id: city.id, name: city.name, counties: [...cityCounties[k]].map((ci) => counties[ci].id), outline };
+    for (const ci of cityCounties[k]) citiesByCounty[ci].push(entry);
+  });
+  console.log(`${citiesByCounty.reduce((a, l) => a + l.length, 0)} city entries; ${cityCounties.filter((x) => x.size > 1).length} cities span counties`);
 
   // 3. Write each county's file.
   const index = [];
