@@ -54,7 +54,7 @@ jobs:
       - name: Test
         run: node scripts/test.mjs
       - name: Download ${{ matrix.state }} from Geofabrik
-        run: curl -fsSL --retry 5 --retry-delay 30 -o state.osm.pbf "https://download.geofabrik.de/north-america/us/${{ matrix.state }}-latest.osm.pbf" && ls -lh state.osm.pbf
+        run: curl -fsSL --retry 8 --retry-delay 30 --retry-all-errors -o state.osm.pbf "https://download.geofabrik.de/north-america/us/${{ matrix.state }}-latest.osm.pbf" && ls -lh state.osm.pbf
       - name: Build county files
         run: |
           NAME=$(printf '%s' "${{ matrix.state }}" | sed 's/-/ /g' | awk '{for (i = 1; i <= NF; i++) $i = toupper(substr($i, 1, 1)) substr($i, 2)} 1')
